@@ -95,6 +95,12 @@ class JobRoute:
     - ``kind == "rebalance-apply"`` -> ``action="rebalance_apply"``: shell the
       deterministic, zero-LLM apply job; ``command`` is the argv to run
       (``python -m app.rebalance_apply <batch_id>``). NO LLM on this path.
+    - ``kind == "screen"`` -> ``action="screen"``: run the LLM ``trade-screen``
+      discovery step then the deterministic, atomic fan-out. Unlike a single,
+      the screen job writes **no** ``decisions`` row and is NOT routed through
+      :func:`run_one_job`'s ``write_decision``/``fail`` success path — it is
+      marked ``done`` *inside* the fan-out transaction
+      (:meth:`~app.sqlite_store.SqliteStore.enqueue_screened_batch`).
     """
 
     action: str
@@ -128,6 +134,17 @@ def route_job(job: dict[str, Any]) -> JobRoute:
             kind=kind,
             command=command,
             batch_id=batch_id,
+        )
+
+    if kind == "screen":
+        # Discovery-only LLM step + deterministic atomic fan-out. The screen job
+        # is marked done inside the fan-out txn (enqueue_screened_batch), so the
+        # caller must NOT run this through write_decision/fail on success.
+        return JobRoute(
+            action="screen",
+            job_id=job_id,
+            kind=kind,
+            batch_id=job.get("batch_id"),
         )
 
     return JobRoute(action="orchestrate", job_id=job_id, kind=kind)

@@ -178,8 +178,65 @@ def _apply_batch_with_conn(
     n_done = len(done_rows)
     n_failed = len(failed_rows)
 
-    # -- Barrier: terminal only when done + failed == N ----------------------
-    if n == 0 or (n_done + n_failed) < n:
+    # -- Barrier gates on the explicit, atomically-set ``batches.n_universe`` --
+    # The screen fan-out (enqueue_screened_batch) writes singles + apply +
+    # n_universe in ONE txn, so n_universe is the authoritative target:
+    #   NULL -> fan-out not committed yet: DEFER (never treat absent as 0).
+    #   0    -> nothing to rebalance: noop record + terminal batch IMMEDIATELY
+    #           (do NOT enter _handle_defer, which would 20x-defer then falsely
+    #           mark the batch failed).
+    #   N    -> require done + failed == N (and the live single-count == N).
+    batch_row = conn.execute(
+        "SELECT n_universe FROM batches WHERE batch_id=?", (batch_id,)
+    ).fetchone()
+    n_universe = batch_row["n_universe"] if batch_row is not None else None
+
+    if n_universe is None:
+        # Fan-out not committed yet; defer (bounded by max_defers).
+        return _handle_defer(
+            conn,
+            batch_id,
+            path=path,
+            n=n,
+            n_done=n_done,
+            n_failed=n_failed,
+            max_defers=max_defers,
+            store=store,
+        )
+
+    target = int(n_universe)
+
+    if target == 0:
+        # Empty discovery AND zero holdings: short-circuit to a noop record and
+        # mark the batch terminal immediately. No defer, no abort.
+        _write_rebalance_record(
+            conn,
+            batch_id,
+            status="noop",
+            n_universe=0,
+            n_done=n_done,
+            n_failed=n_failed,
+            n_orders=0,
+            reason="empty universe: nothing to rebalance",
+            plan=None,
+        )
+        _mark_batch(conn, batch_id, "noop")
+        ledger = Ledger(db_path=path)
+        try:
+            _refresh_summary(conn, ledger, price_fetcher=price_fetcher)
+        finally:
+            ledger.close()
+        return RebalanceResult(
+            batch_id=batch_id,
+            status="noop",
+            n_universe=0,
+            n_done=n_done,
+            n_failed=n_failed,
+            reason="empty universe: nothing to rebalance",
+        )
+
+    # -- Barrier: terminal only when done + failed == N (live count == N too) --
+    if n != target or (n_done + n_failed) < target:
         return _handle_defer(
             conn,
             batch_id,

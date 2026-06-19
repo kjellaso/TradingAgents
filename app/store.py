@@ -69,11 +69,18 @@ def make_job_id(
       the same ticker/date overwrites rather than duplicating.
     - ``rebalance-apply`` jobs are ticker-less and keyed ``f"{batch_id}_apply"``
       so the single apply step for a batch is idempotent.
+    - ``screen`` jobs are ticker-less and keyed ``f"{batch_id}_screen"`` so the
+      one discovery step for a batch is idempotent (the deterministic id is the
+      authoritative double-click guard).
     """
     if kind == "rebalance-apply":
         if not batch_id:
             raise ValueError("rebalance-apply job requires a 'batch_id'")
         return f"{batch_id}_apply"
+    if kind == "screen":
+        if not batch_id:
+            raise ValueError("screen job requires a 'batch_id'")
+        return f"{batch_id}_screen"
     if not ticker or not trade_date:
         raise ValueError("single job requires non-empty 'ticker' and 'trade_date'")
     return f"{trade_date}_{ticker}"

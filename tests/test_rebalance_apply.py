@@ -20,6 +20,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+from datetime import datetime, timezone
 
 import pytest
 
@@ -50,7 +51,34 @@ def _prices(**kw):
 
 
 def _seed_batch(store, batch_id, trade_date, tickers):
-    """Enqueue one rebalance-apply job + N single jobs sharing a batch_id."""
+    """Enqueue one rebalance-apply job + N single jobs sharing a batch_id.
+
+    Also seeds the ``batches`` row with ``n_universe = len(tickers)``,
+    mirroring what ``enqueue_rebalance_batch`` (scheduler) and
+    ``enqueue_screened_batch`` (screen fan-out) both do in production.
+
+    The Phase 2 barrier reads ``batches.n_universe`` and defers on NULL, so
+    any helper that seeds a batch for the apply tests MUST create that row
+    with N fixed. ``enqueue`` alone only creates a ``jobs`` row, not a
+    ``batches`` row, so we must INSERT it explicitly here.
+    """
+    # Create (or update) the batches row with n_universe set BEFORE the apply
+    # job is enqueued, so the barrier can read a non-NULL value immediately.
+    tickers = list(tickers)
+    n = len(tickers)
+    store._write(
+        lambda c: c.execute(
+            """
+            INSERT INTO batches (batch_id, trade_date, status, strategy,
+                                 defer_count, n_universe, created_at)
+            VALUES (?, ?, 'open', 'value', 0, ?, ?)
+            ON CONFLICT(batch_id) DO UPDATE SET
+                trade_date=excluded.trade_date,
+                n_universe=excluded.n_universe
+            """,
+            (batch_id, trade_date, n, datetime.now(timezone.utc).isoformat()),
+        )
+    )
     store.enqueue({"kind": "rebalance-apply", "trade_date": trade_date, "batch_id": batch_id})
     for ticker in tickers:
         store.enqueue(

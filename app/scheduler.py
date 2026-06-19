@@ -391,6 +391,18 @@ def enqueue_rebalance_batch(
             }
         )
 
+    # Fix the barrier target BEFORE the apply job is claimable. The
+    # rebalance-apply barrier gates on ``batches.n_universe`` (NULL -> defer),
+    # so this non-screen path must set it explicitly to the deduped single
+    # count, exactly as the screen fan-out sets it atomically. Without this the
+    # apply job would defer forever (NULL) and eventually abort.
+    store._write(
+        lambda c: c.execute(
+            "UPDATE batches SET n_universe=? WHERE batch_id=?",
+            (len(seen), batch_id),
+        )
+    )
+
     try:
         store.enqueue(
             {

@@ -46,6 +46,7 @@ from pathlib import Path
 from typing import Any
 
 from app.store import Store, _parse_date, _utcnow_iso, make_job_id
+from app.strategy import DEFAULT_STRATEGY
 
 __all__ = ["SqliteStore", "DEFAULT_DB_PATH", "connect"]
 
@@ -158,6 +159,12 @@ class SqliteStore(Store):
         """
         self._ensure_column("batches", "strategy", "TEXT NOT NULL DEFAULT 'value'")
         self._ensure_column("batches", "defer_count", "INTEGER NOT NULL DEFAULT 0")
+        # Per-batch screened universe size, set atomically by the screen fan-out.
+        # NULLABLE on purpose: NULL means "fan-out not committed yet" so the
+        # rebalance-apply barrier defers (it must NOT treat an absent count as 0).
+        # Intentionally distinct from ``rebalances.n_universe`` (NOT NULL DEFAULT
+        # 0), which is a terminal audit count on a different table.
+        self._ensure_column("batches", "n_universe", "INTEGER")
 
     def _ensure_column(self, table: str, column: str, decl: str) -> None:
         cols = {r["name"] for r in self._conn.execute(f"PRAGMA table_info({table})")}
@@ -439,6 +446,130 @@ class SqliteStore(Store):
 
         return self._write(_do)
 
+    def enqueue_screened_batch(
+        self,
+        batch_id: str,
+        trade_date: str,
+        universe: list[str],
+        strategy: str = DEFAULT_STRATEGY,
+        screen_job_id: str | None = None,
+    ) -> int:
+        """Atomically fan out a screened universe into the rebalance pipeline.
+
+        Inputs are assumed PRE-VALIDATED by the producer (the ``trade-screen``
+        skill / ``screen_support.fan_out``): ``universe`` tickers have passed
+        ``validate_and_cap`` and ``strategy``/``trade_date`` originate from the
+        already-validated batch — this method does not re-run ``normalize_strategy``
+        or date validation.
+
+        Implemented as ONE ``_write`` (one ``BEGIN IMMEDIATE``…commit) using RAW
+        ``conn.execute`` — NEVER ``self.enqueue`` — because ``_write`` holds a
+        non-reentrant lock and issues its own ``BEGIN IMMEDIATE``; nesting
+        ``enqueue`` would deadlock / nest the transaction. In the single txn:
+
+        (a) one ``single`` job per ticker, ``ON CONFLICT(id) DO NOTHING`` (NOT
+            the resurrecting ``DO UPDATE SET status='pending'`` of
+            :meth:`enqueue`) so a re-run never un-completes a done single;
+        (b) one ``rebalance-apply`` job, ``ON CONFLICT(id) DO NOTHING`` (also
+            respecting the ``ux_open_rebalance_apply`` partial index);
+        (c) the ``batches`` row is ensured (created if absent) with
+            ``n_universe = len(universe)`` and the given ``strategy``;
+        (d) the screen job is marked ``done`` (status + finished_at).
+
+        One transaction ⇒ partial fan-out is impossible and the screen job is
+        never ``done`` without its singles + apply + n_universe (S2). Idempotent
+        on re-run: ``DO NOTHING`` means a re-run never duplicates or resurrects
+        a job. Returns ``len(universe)`` (the committed n_universe).
+        """
+        from app.scheduler import guess_asset_type
+
+        # Order-preserving dedup; tickers are already validated/capped upstream.
+        seen: set[str] = set()
+        tickers: list[str] = []
+        for raw in universe:
+            ticker = str(raw).strip().upper()
+            if not ticker or ticker in seen:
+                continue
+            seen.add(ticker)
+            tickers.append(ticker)
+        n_universe = len(tickers)
+        now = _utcnow_iso()
+        apply_id = make_job_id(None, trade_date, kind="rebalance-apply", batch_id=batch_id)
+
+        def _do(conn: sqlite3.Connection) -> int:
+            # (c) Ensure the batches row exists with the committed universe size.
+            # Mirrors scheduler._ensure_batch_row's INSERT shape. On conflict we
+            # ONLY set n_universe — the batch row's strategy/trade_date were set
+            # authoritatively by the producer (api._enqueue_screen_job) and must
+            # NOT be clobbered: the ``strategy`` arg here is a fallback for the
+            # never-in-practice case where the row does not yet exist, and the
+            # screen job payload does not carry strategy, so overwriting would
+            # silently drop the user's selection (read downstream by
+            # orchestrate_support.strategy_brief_for_job).
+            conn.execute(
+                """
+                INSERT INTO batches
+                    (batch_id, trade_date, status, strategy, defer_count,
+                     n_universe, created_at)
+                VALUES (?, ?, 'open', ?, 0, ?, ?)
+                ON CONFLICT(batch_id) DO UPDATE SET
+                    n_universe=excluded.n_universe
+                """,
+                (batch_id, trade_date, strategy, n_universe, now),
+            )
+
+            # (a) One single job per ticker — DO NOTHING (never resurrect a done
+            # single). Column list matches enqueue()'s jobs INSERT exactly.
+            for ticker in tickers:
+                conn.execute(
+                    """
+                    INSERT INTO jobs
+                        (id, kind, ticker, trade_date, batch_id, asset_type,
+                         priority, reason, created_at, status, claimed_at,
+                         finished_at)
+                    VALUES
+                        (?, 'single', ?, ?, ?, ?, 0, 'rebalance', ?, 'pending',
+                         NULL, NULL)
+                    ON CONFLICT(id) DO NOTHING
+                    """,
+                    (
+                        make_job_id(ticker, trade_date),
+                        ticker,
+                        trade_date,
+                        batch_id,
+                        guess_asset_type(ticker),
+                        now,
+                    ),
+                )
+
+            # (b) The single rebalance-apply job — DO NOTHING (respects the
+            # ux_open_rebalance_apply partial unique index).
+            conn.execute(
+                """
+                INSERT INTO jobs
+                    (id, kind, ticker, trade_date, batch_id, asset_type,
+                     priority, reason, created_at, status, claimed_at,
+                     finished_at)
+                VALUES
+                    (?, 'rebalance-apply', NULL, ?, ?, NULL, 0, 'rebalance', ?,
+                     'pending', NULL, NULL)
+                ON CONFLICT(id) DO NOTHING
+                """,
+                (apply_id, trade_date, batch_id, now),
+            )
+
+            # (d) Mark the screen job done — inside this same txn so it is never
+            # done without its singles/apply/n_universe (S2/S5 crash window).
+            if screen_job_id:
+                conn.execute(
+                    "UPDATE jobs SET status='done', finished_at=? WHERE id=?",
+                    (now, screen_job_id),
+                )
+
+            return n_universe
+
+        return self._write(_do)
+
     # -- Store interface: reads ----------------------------------------------
 
     def list_decisions(self) -> list[dict[str, Any]]:
@@ -479,7 +610,9 @@ class SqliteStore(Store):
             """
             SELECT d.* FROM decisions d
             LEFT JOIN outcomes o ON o.job_id = d.job_id
-            WHERE o.job_id IS NULL AND d.kind != 'rebalance-apply'
+            WHERE o.job_id IS NULL
+              AND d.kind != 'rebalance-apply'
+              AND d.kind != 'screen'
             ORDER BY d.job_id
             """
         ).fetchall()
@@ -585,6 +718,14 @@ CREATE UNIQUE INDEX IF NOT EXISTS ux_open_rebalance_apply
     ON jobs(trade_date)
     WHERE kind = 'rebalance-apply' AND status IN ('pending', 'in_progress');
 
+-- At most one OPEN screen job per trade_date. Backstops the deterministic
+-- ``{batch_id}_screen`` id against two near-simultaneous ``POST /analyze`` clicks
+-- (reclaim of an interrupted screen job is handled separately by the committed
+-- ``screen_universe`` no-op gate).
+CREATE UNIQUE INDEX IF NOT EXISTS ux_open_screen
+    ON jobs(trade_date)
+    WHERE kind = 'screen' AND status IN ('pending', 'in_progress');
+
 CREATE INDEX IF NOT EXISTS ix_jobs_status_priority ON jobs(status, priority);
 
 CREATE TABLE IF NOT EXISTS decisions (
@@ -647,6 +788,11 @@ CREATE TABLE IF NOT EXISTS batches (
     -- How many times the rebalance-apply job deferred waiting for the batch to
     -- complete; the abort bound trips when this exceeds the configured cap.
     defer_count INTEGER NOT NULL DEFAULT 0,
+    -- Screened universe size, set atomically by the screen fan-out. NULLABLE on
+    -- purpose: NULL => fan-out not committed yet (barrier defers, NOT treated as
+    -- 0). Distinct from ``rebalances.n_universe`` (a terminal audit count). Old
+    -- DBs gain this column via ``_ensure_column`` in ``_migrate``.
+    n_universe  INTEGER,
     created_at  TEXT
 );
 
@@ -699,5 +845,37 @@ CREATE TABLE IF NOT EXISTS backtest_equity (
     cash        REAL,
     holdings    TEXT,   -- JSON {ticker: value}
     PRIMARY KEY (run_id, seq)
+);
+
+-- UI-driven screening scope (singleton). The API persists the user's theme /
+-- exchange / cap choice here; the LLM screen step reads it to scope discovery.
+CREATE TABLE IF NOT EXISTS universe_selection (
+    id         INTEGER PRIMARY KEY CHECK (id = 1),
+    themes     TEXT,   -- JSON list of theme codes
+    exchanges  TEXT,   -- JSON list of exchange codes
+    cap        INTEGER,
+    updated_at TEXT
+);
+
+-- Authoritative committed universe per batch (S1 no-op gate). One row per
+-- batch_id, written once by the screen step's commit; its presence makes a
+-- reclaimed screen job skip the LLM and re-run only the deterministic fan-out.
+CREATE TABLE IF NOT EXISTS screen_universe (
+    batch_id   TEXT PRIMARY KEY,
+    tickers    TEXT,   -- JSON list of suffixed tickers
+    status     TEXT,
+    created_at TEXT
+);
+
+-- Per-candidate audit/UI rows for a screen (rationale, theme, exchange). Not
+-- authoritative for fan-out (``screen_universe`` is); surfaced by GET /screen.
+CREATE TABLE IF NOT EXISTS screen_results (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    batch_id   TEXT,
+    ticker     TEXT,
+    theme      TEXT,
+    exchange   TEXT,
+    rationale  TEXT,
+    created_at TEXT
 );
 """
