@@ -100,6 +100,8 @@ route = route_job(job)  # JobRoute(action, job_id, kind, command, batch_id)
   debate (step 2b-i below).
 - `route.action == "rebalance_apply"` (kind `"rebalance-apply"`) -> run the
   deterministic, **zero-LLM** apply job (step 2b-ii below).
+- `route.action == "screen"` (kind `"screen"`) -> run the `trade-screen`
+  skill in fresh context (step 2b-iii below).
 
 #### 2b-i. `single` -> run the debate IN FRESH CONTEXT
 
@@ -154,10 +156,12 @@ through" the rebalance yourself.
 
 Behaviour you can rely on (see `app/rebalance_apply.py`):
 
-- **Barrier:** if the batch's N per-ticker jobs are not all terminal
-  (`done + failed == N`), the command **defers** — it re-enqueues the
-  `rebalance-apply` job and exits 0. The loop will simply claim it again on a
-  later pass; keep draining other jobs meanwhile.
+- **Barrier:** the barrier reads `batches.n_universe` (nullable INTEGER, distinct
+  from `rebalances.n_universe`): **NULL → defer** (fan-out not committed yet; do
+  not treat as 0); **0 → short-circuit to a noop rebalance record + mark batch
+  terminal immediately** (do not enter the defer cycle); **else require
+  `done + failed == n_universe`** (and live single-count == n_universe) before
+  applying.
 - **Failed ticker held:** a per-ticker job that `failed` is held at its current
   position — never force-traded.
 - **Abort bound:** after too many defers the batch is marked `failed` with a
@@ -167,6 +171,54 @@ Behaviour you can rely on (see `app/rebalance_apply.py`):
 This path does not call `run_one_job` (that helper owns the LLM-decision write
 path). The apply command manages its own DB writes (rebalance record, ledger,
 summary) inside its own transactions. After it returns, loop back to step 1.
+
+#### 2b-iii. `screen` -> run the `trade-screen` skill in fresh context (LLM)
+
+A `screen` job (kind `"screen"`) is the discovery-only screener that proposes
+candidate tickers before the per-ticker debate runs. Route it when
+`route.action == "screen"`.
+
+Run the **`trade-screen`** skill **in a fresh sub-run / cleared context** (same
+pattern as `trade-orchestrate` in §2b-i — the forever-session must not
+accumulate context across jobs):
+
+```python
+from app.loop_support import route_job
+
+route = route_job(job)  # route.action == "screen"
+# invoke the trade-screen skill in fresh context, passing the full job dict
+```
+
+**Reclaim / no-op contract.** The `trade-screen` skill's first action (before
+any LLM call) is `screen_support.get_committed_universe(batch_id)`. If a
+universe was already committed (crash after txn A but before txn B), the skill
+skips discovery entirely and re-runs only the deterministic fan-out — an exact
+no-op on the LLM path. The loop does not need to inspect `screen_universe`
+itself; the skill's gate handles it.
+
+**Self-terminating contract.** The screen job is marked `done` **inside** the
+`screen_support.fan_out` transaction (txn B, plan S2). That transaction also
+writes the `kind=single` jobs, the `kind=rebalance-apply` job, and
+`batches.n_universe` atomically. Because the terminal marking happens inside the
+skill (not via `run_one_job`'s decision write path), the loop **must not** call
+`write_decision` or `store.fail` for a successfully completed screen job.
+`run_one_job` is not used for this path.
+
+**Failure.** If the skill raises before `fan_out` completes, let the exception
+propagate so the loop can call `store.fail(screen_job_id, error)`. No apply job
+exists at that point (it is only created in the successful fan-out txn), so
+there is no dangling apply row. `GET /screen/{batch_id}` will derive status
+`failed`.
+
+After the skill returns (or `store.fail` is called), loop back to step 1 — do
+not idle.
+
+| Contract | Mechanism |
+|---|---|
+| Terminal marking | `fan_out` txn B marks screen job `done`; loop does not write a decision |
+| No-op on reclaim | `get_committed_universe` gate in skill (step 1) skips LLM; `fan_out` is idempotent (`DO NOTHING`) |
+| Failure before fan-out | Exception propagates → `store.fail`; no dangling apply |
+| Context isolation | Skill runs in fresh sub-run; no per-job state leaks into the next job |
 
 ### Who owns the `write_decision` call
 
