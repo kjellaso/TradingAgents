@@ -24,16 +24,29 @@ def get_fundamentals(ticker: str, curr_date: str = None) -> str:
 
     Args:
         ticker (str): Ticker symbol of the company
-        curr_date (str): Current date you are trading at, yyyy-mm-dd (not used for Alpha Vantage)
+        curr_date (str): Current date you are trading at, yyyy-mm-dd
 
     Returns:
         str: Company overview data including financial ratios and key metrics
-    """
-    params = {
-        "symbol": ticker,
-    }
 
-    return _make_api_request("OVERVIEW", params)
+    Note: Alpha Vantage's OVERVIEW endpoint returns *latest* metrics (market cap,
+    trailing P/E, margins, analyst targets) with no historical/as-of variant. In
+    backtest mode that would be look-ahead, so OVERVIEW is withheld and the caller
+    is pointed at the date-filtered statements (balance sheet / income / cash
+    flow), which ARE point-in-time.
+    """
+    from tradingagents.dataflows.config import get_config
+
+    if get_config().get("backtest_as_of"):
+        return (
+            "[get_fundamentals] Company OVERVIEW (market cap, trailing P/E, margins, "
+            "analyst targets) is latest-only with no as-of variant, so it is withheld "
+            "during a backtest to avoid look-ahead bias. Use get_balance_sheet / "
+            "get_income_statement / get_cashflow, which are filtered to fiscal periods "
+            f"ending on or before {curr_date or 'the as-of date'}."
+        )
+
+    return _make_api_request("OVERVIEW", {"symbol": ticker})
 
 
 def get_balance_sheet(ticker: str, freq: str = "quarterly", curr_date: str = None):

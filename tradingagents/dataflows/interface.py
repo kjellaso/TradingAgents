@@ -1,4 +1,5 @@
 import logging
+import re
 
 from .alpha_vantage import (
     get_balance_sheet as get_alpha_vantage_balance_sheet,
@@ -158,8 +159,44 @@ def get_vendor(category: str, method: str = None) -> str:
     # Fall back to category-level configuration
     return config.get("data_vendors", {}).get(category, "default")
 
+# Matches a leading ISO date, so date-prefixed timestamps ("2030-01-01T09:30",
+# "2030-01-01 09:30") are clamped too — not just bare "YYYY-MM-DD". A caller can
+# therefore never slip the future past the chokepoint via a timestamp suffix.
+_ISO_DATE_PREFIX_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})")
+
+
+def _clamp_dates_to_as_of(args: tuple, kwargs: dict, as_of: str) -> tuple[tuple, dict]:
+    """Cap every ISO-date(-prefixed) arg/kwarg to ``as_of`` so no call reads the future.
+
+    This is the backtest no-lookahead guarantee, enforced at the single data
+    chokepoint rather than trusting each agent to pass an honest ``end_date``.
+    Any positional/keyword string whose leading ``YYYY-MM-DD`` is strictly greater
+    than ``as_of`` is replaced with ``as_of``; non-date values and dates already
+    <= as_of pass through untouched. A start_date pushed forward to as_of yields
+    an empty/degenerate window — correct: there is no pre-as_of data to hide, and
+    never any post-as_of data to leak.
+    """
+    def clamp(v):
+        if isinstance(v, str):
+            m = _ISO_DATE_PREFIX_RE.match(v)
+            if m and m.group(1) > as_of:
+                return as_of
+        return v
+
+    return tuple(clamp(a) for a in args), {k: clamp(v) for k, v in kwargs.items()}
+
+
 def route_to_vendor(method: str, *args, **kwargs):
-    """Route method calls to appropriate vendor implementation with fallback support."""
+    """Route method calls to appropriate vendor implementation with fallback support.
+
+    In backtest mode (``config["backtest_as_of"]`` set) every date argument is
+    hard-clamped to the as-of date first, so agents physically cannot fetch data
+    from after the simulated decision date.
+    """
+    as_of = get_config().get("backtest_as_of")
+    if as_of:
+        args, kwargs = _clamp_dates_to_as_of(args, kwargs, as_of)
+
     category = get_category_for_method(method)
     vendor_config = get_vendor(category, method)
     primary_vendors = [v.strip() for v in vendor_config.split(',')]
