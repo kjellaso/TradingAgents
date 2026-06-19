@@ -8,7 +8,7 @@ instrument instead of failing/mismatching.
 import pandas as pd
 
 import tradingagents.agents.utils.agent_utils as au
-import tradingagents.graph.trading_graph as tg
+import tradingagents.dataflows.returns as returns
 from tradingagents.graph.trading_graph import TradingAgentsGraph
 
 
@@ -42,7 +42,9 @@ def test_fetch_returns_normalizes_symbol(monkeypatch):
         def history(self, *args, **kwargs):
             return pd.DataFrame({"Close": [100.0, 101.0, 102.0, 103.0, 104.0, 105.0, 106.0]})
 
-    monkeypatch.setattr(tg.yf, "Ticker", FakeTicker)
+    # The return math now lives in the LLM-free ``dataflows.returns`` module;
+    # the graph method is a thin wrapper. Patch yfinance at its real home.
+    monkeypatch.setattr(returns.yf, "Ticker", FakeTicker)
 
     # _fetch_returns does not use ``self``; call unbound to avoid building the graph.
     raw, alpha, days = TradingAgentsGraph._fetch_returns(
