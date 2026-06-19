@@ -14,8 +14,15 @@ Endpoints
 - ``GET  /trades``       — recent paper trades.
 - ``GET  /performance``  — portfolio value series + return vs benchmark (alpha).
 - ``GET  /queue``        — queue depth (pending/in_progress/done/failed).
-- ``POST /analyze``      — enqueue a rebalance batch; returns ``batch_id``.
-                           Idempotent per trade_date (one open rebalance/day).
+- ``GET  /universe``     — the persisted theme/exchange/cap selection + the
+                           full lists of selectable themes and exchanges.
+- ``PUT  /universe``     — validate + persist a theme/exchange/cap selection.
+- ``GET  /screen/{id}``  — committed screen universe + audit rows + derived status.
+- ``POST /analyze``      — enqueue a batch; returns ``batch_id``. With a theme
+                           selection it enqueues ONE ``screen`` job (discovery
+                           runs later in the loop); with no themes it falls back
+                           to the held∪watchlist rebalance. Idempotent per
+                           trade_date (one open screen/rebalance per day).
 
 The app is constructed lazily (``app.api.app`` via ``__getattr__``) so merely
 importing this module opens no database — matching ``app.ui.dashboard``.
@@ -30,18 +37,46 @@ from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from fastapi import FastAPI, Query
+from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
 
+from app.exchanges import EXCHANGES
 from app.ledger import Ledger
-from app.scheduler import enqueue_rebalance_batch
+from app.scheduler import enqueue_rebalance_batch, rebalance_batch_id
 from app.sqlite_store import DEFAULT_DB_PATH, SqliteStore, connect
+from app.store import make_job_id
 from app.strategy import STRATEGIES, normalize_strategy
+from app.themes import THEMES, normalize_themes
+from app.universe import get_selection, set_selection
 
 __all__ = ["create_app"]
 
 # A price fetcher takes (ticker, as_of_date) -> close price or None.
 PriceFetcher = Callable[[str, str], "float | None"]
+
+
+class UniverseSelection(BaseModel):
+    """Request body for ``PUT /universe`` — the screening scope to persist.
+
+    Field-level validation (subset/cap bounds) is delegated to
+    :func:`app.universe.set_selection`, which raises ``ValueError`` on any
+    violation; the endpoint maps that to a 422 with the message.
+    """
+
+    themes: list[str] = Field(default_factory=list)
+    exchanges: list[str] = Field(default_factory=list)
+    cap: int = 10
+
+
+class AnalyzeRequest(BaseModel):
+    """Optional request body for ``POST /analyze``.
+
+    ``themes`` overrides the stored ``universe_selection`` themes for this run
+    (an empty/unknown list cleanly falls back to the no-theme rebalance path).
+    """
+
+    themes: list[str] | None = None
 
 
 def _default_price_fetcher() -> PriceFetcher:
@@ -101,6 +136,105 @@ def _latest_targets(db_path: Any) -> dict[str, float]:
     return {str(k): float(v) for k, v in targets.items()}
 
 
+def _enqueue_screen_job(
+    store: SqliteStore,
+    screen_job_id: str,
+    trade_date: str,
+    batch_id: str,
+    strategy: str,
+) -> None:
+    """Idempotently enqueue ONE ``screen`` job + ensure its ``batches`` row.
+
+    Runs as ONE ``store._write`` (one ``BEGIN IMMEDIATE``…commit, holding the
+    store's write lock) so it is safe under the shared-store-across-threads
+    model the API uses. Both writes use ``ON CONFLICT … DO NOTHING`` — NOT the
+    resurrecting ``DO UPDATE SET status='pending'`` of :meth:`SqliteStore.enqueue`
+    — so a second same-day ``POST /analyze`` never resets an ``in_progress``
+    screen job back to ``pending`` (plan S5 / MEDIUM-2). The deterministic id
+    (``{batch_id}_screen``) is the authoritative double-click guard; the
+    ``ux_open_screen`` partial-unique index is a structural backstop.
+
+    The ``batches`` row mirrors ``scheduler._ensure_batch_row``'s INSERT shape
+    but DO NOTHING on conflict so it never clobbers an ``n_universe`` the screen
+    fan-out may have already committed.
+    """
+    now = datetime.now(timezone.utc).isoformat()
+
+    def _do(conn: sqlite3.Connection) -> None:
+        conn.execute(
+            """
+            INSERT INTO batches
+                (batch_id, trade_date, status, strategy, defer_count, created_at)
+            VALUES (?, ?, 'open', ?, 0, ?)
+            ON CONFLICT(batch_id) DO NOTHING
+            """,
+            (batch_id, trade_date, strategy, now),
+        )
+        conn.execute(
+            """
+            INSERT INTO jobs
+                (id, kind, ticker, trade_date, batch_id, asset_type,
+                 priority, reason, created_at, status, claimed_at, finished_at)
+            VALUES
+                (?, 'screen', NULL, ?, ?, NULL, 0, 'analyze-button', ?,
+                 'pending', NULL, NULL)
+            ON CONFLICT(id) DO NOTHING
+            """,
+            (screen_job_id, trade_date, batch_id, now),
+        )
+
+    store._write(_do)
+
+
+def _derive_screen_status(
+    *,
+    job_status: str | None,
+    has_universe: bool,
+    batch_status: str | None,
+    rebalance_status: str | None,
+) -> str:
+    """Derive the UI-facing batch status from the screen state machine (S5).
+
+    Inputs: the ``screen`` job status, whether a ``screen_universe`` row is
+    committed, the ``batches`` terminal status, and any ``rebalances`` record
+    status. Precedence:
+
+    - ``complete``  — the rebalance-apply for the batch finished (a rebalances
+      record exists, or the batch reached a terminal apply/noop state).
+    - ``failed``    — the screen LLM step failed and no universe was committed.
+    - ``stalled``   — a universe is committed but the batch was aborted
+      (``batches.status='failed'`` from the defer bound, R9 / LOW-2), distinct
+      from a genuine screen ``failed``.
+    - ``analyzing`` — a universe is committed and the singles are in flight.
+    - ``pending`` / ``screening`` — the screen job exists but no universe yet.
+    - ``unknown``   — no screen job and no committed universe for this batch.
+    """
+    # INVARIANT: a batch's terminal apply state is mutually exclusive — a
+    # rebalance/batch is EITHER applied/noop (success) OR failed (abort,
+    # rebalance_apply.py), never both. So checking applied/noop first cannot mask
+    # a failed/stalled batch (the failed paths are caught by the has_universe
+    # branch below, → 'stalled'). If that invariant ever breaks, revisit ordering.
+    # Apply finished (or short-circuited to a noop) → the batch is complete.
+    if rebalance_status in ("applied", "noop") or batch_status in ("applied", "noop"):
+        return "complete"
+    # Screen step failed before committing anything → terminal failure.
+    if job_status == "failed" and not has_universe:
+        return "failed"
+    if has_universe:
+        # Universe committed but the batch was aborted (fan-out never landed or
+        # the apply barrier tripped its defer bound) OR the screen job itself
+        # failed after a partial commit → stalled, not a live analysis.
+        if batch_status == "failed" or rebalance_status == "failed" or job_status == "failed":
+            return "stalled"
+        # Universe committed and singles fanned out / in flight.
+        return "analyzing"
+    if job_status in ("pending", "in_progress"):
+        return "screening" if job_status == "in_progress" else "pending"
+    # Any other non-terminal screen-job state (e.g. a bare 'done' with no
+    # committed universe) is not in the UI vocabulary → report 'unknown'.
+    return "unknown"
+
+
 def create_app(
     *,
     db_path: Any = None,
@@ -140,12 +274,23 @@ def create_app(
         description="Read-only portfolio/queue views + an enqueue-only Analyze trigger (no LLM).",
         version="1.0.0",
     )
-    # Browser dashboard runs on a different origin in dev; allow it. "*" is fine
-    # for a local single-user paper tool; tighten via cors_origins in deployment.
+    # The dashboard runs on a different origin in dev, so CORS must allow it —
+    # but PUT /universe and POST /analyze are state-mutating, so we do NOT default
+    # to wildcard. Precedence: explicit cors_origins arg > TRADINGAGENTS_CORS env
+    # (comma-separated; "*" allowed as an explicit opt-in) > localhost dev origins.
+    if cors_origins is None:
+        env_cors = os.environ.get("TRADINGAGENTS_CORS", "").strip()
+        if env_cors:
+            cors_origins = [o.strip() for o in env_cors.split(",") if o.strip()]
+        else:
+            cors_origins = [
+                "http://localhost:3000",
+                "http://127.0.0.1:3000",
+            ]
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=cors_origins or ["*"],
-        allow_methods=["GET", "POST"],
+        allow_origins=cors_origins,
+        allow_methods=["GET", "POST", "PUT"],
         allow_headers=["*"],
     )
 
@@ -247,11 +392,126 @@ def create_app(
 
         return {"run_id": run_id, "equity": load_equity(run_id, db_path=_db_path)}
 
-    @app.post("/analyze", summary="Enqueue a rebalance batch (no LLM)")
-    def analyze(strategy: str = Query(None, description="value | signal | fast")) -> dict[str, Any]:
-        # Universe = current holdings ∪ configured watchlist. The actual analysis
-        # is done later by the interactive loop; here we only write job rows.
+    @app.get("/universe", summary="Persisted screening scope + selectable options")
+    def universe() -> dict[str, Any]:
+        # Reads the singleton selection (re-normalised by the universe layer) and
+        # exposes the full option lists so the UI can render the toggles without
+        # hard-coding theme/exchange knowledge.
+        selection = get_selection(_db_path)
+        return {
+            **selection,
+            "available_themes": list(THEMES),
+            "available_exchanges": [
+                {"code": e.code, "display": e.display} for e in EXCHANGES
+            ],
+        }
+
+    @app.put("/universe", summary="Validate + persist the screening scope")
+    def put_universe(selection: UniverseSelection) -> dict[str, Any]:
+        # Validation (subset + cap bounds) lives in set_selection; a ValueError
+        # there is a client error → 422 with the message. On success we echo the
+        # persisted (normalised) selection by re-reading it.
+        try:
+            set_selection(_db_path, selection.themes, selection.exchanges, selection.cap)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return get_selection(_db_path)
+
+    @app.get("/screen/{batch_id}", summary="Committed screen universe + derived status")
+    def screen(batch_id: str) -> dict[str, Any]:
+        # Pure read: committed universe (screen_universe), audit rows
+        # (screen_results) and a status derived from the screen job + the
+        # committed universe + the batch/rebalance terminal state (plan S5).
+        conn = connect(_db_path)
+        try:
+            uni_row = conn.execute(
+                "SELECT tickers FROM screen_universe WHERE batch_id=?", (batch_id,)
+            ).fetchone()
+            result_rows = conn.execute(
+                "SELECT ticker, theme, exchange, rationale "
+                "FROM screen_results WHERE batch_id=? ORDER BY id",
+                (batch_id,),
+            ).fetchall()
+            job_row = conn.execute(
+                "SELECT status FROM jobs WHERE id=?", (f"{batch_id}_screen",)
+            ).fetchone()
+            batch_row = conn.execute(
+                "SELECT status FROM batches WHERE batch_id=?", (batch_id,)
+            ).fetchone()
+            reb_row = conn.execute(
+                "SELECT status FROM rebalances WHERE batch_id=?", (batch_id,)
+            ).fetchone()
+        finally:
+            conn.close()
+
+        universe: list[str] = []
+        if uni_row is not None and uni_row["tickers"]:
+            try:
+                parsed = json.loads(uni_row["tickers"])
+            except (TypeError, ValueError):
+                parsed = []
+            if isinstance(parsed, list):
+                universe = [str(t) for t in parsed]
+        has_universe = uni_row is not None
+
+        results = [
+            {
+                "ticker": r["ticker"],
+                "theme": r["theme"],
+                "exchange": r["exchange"],
+                "rationale": r["rationale"],
+            }
+            for r in result_rows
+        ]
+
+        status = _derive_screen_status(
+            job_status=job_row["status"] if job_row is not None else None,
+            has_universe=has_universe,
+            batch_status=batch_row["status"] if batch_row is not None else None,
+            rebalance_status=reb_row["status"] if reb_row is not None else None,
+        )
+        return {
+            "batch_id": batch_id,
+            "status": status,
+            "universe": universe,
+            "results": results,
+        }
+
+    @app.post("/analyze", summary="Enqueue a screen or rebalance batch (no LLM)")
+    def analyze(
+        strategy: str = Query(None, description="value | signal | fast"),
+        body: AnalyzeRequest | None = None,
+    ) -> dict[str, Any]:
+        # The actual analysis (and, in screen mode, the LLM discovery) is done
+        # later by the interactive loop; here we only write job rows — no LLM.
         chosen = normalize_strategy(strategy) if strategy else _default_strategy
+        selection = get_selection(_db_path)
+        # A themes override in the request body wins over the stored selection;
+        # both are normalised so an empty/unknown list cleanly falls back.
+        override = body.themes if body is not None else None
+        sel_themes = normalize_themes(override) if override is not None else selection["themes"]
+
+        if sel_themes:
+            # Screen mode: enqueue ONE deterministic ``screen`` job. The loop's
+            # trade-screen step reads themes/exchanges/cap from the persisted
+            # ``universe_selection`` row (scoped to this batch by the shared
+            # batch_id) and commits the discovered universe before fanning out.
+            trade_date = datetime.now(timezone.utc).date().isoformat()
+            batch_id = rebalance_batch_id(trade_date)
+            screen_job_id = make_job_id(None, trade_date, kind="screen", batch_id=batch_id)
+            _enqueue_screen_job(_store, screen_job_id, trade_date, batch_id, chosen)
+            return {
+                "status": "queued",
+                "batch_id": batch_id,
+                "mode": "screen",
+                "strategy": chosen,
+                "themes": sel_themes,
+                "exchanges": selection["exchanges"],
+                "cap": selection["cap"],
+            }
+
+        # No themes → preserve the existing behaviour exactly: universe =
+        # current holdings ∪ configured watchlist, fanned out immediately.
         ledger = Ledger(db_path=_db_path)
         try:
             held = list(ledger.snapshot().positions.keys())
