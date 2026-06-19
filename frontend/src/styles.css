@@ -1,0 +1,134 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* ── Monospace-terminal trading aesthetic ──────────────────────────── */
+
+:root {
+  --green: #00ff88;
+  --red: #ff4466;
+  --amber: #ffbb00;
+  --dim: rgba(255, 255, 255, 0.35);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  font-family: "JetBrains Mono", monospace;
+  background-color: oklch(var(--b1));
+}
+
+/* scanline overlay for the terminal aesthetic */
+body::before {
+  content: "";
+  pointer-events: none;
+  position: fixed;
+  inset: 0;
+  z-index: 9999;
+  background: repeating-linear-gradient(
+    0deg,
+    transparent,
+    transparent 2px,
+    rgba(0, 0, 0, 0.04) 2px,
+    rgba(0, 0, 0, 0.04) 4px
+  );
+}
+
+/* Numbers always monospaced */
+.num {
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.02em;
+}
+
+/* Glowing green value */
+.value-up {
+  color: var(--green);
+  text-shadow: 0 0 8px rgba(0, 255, 136, 0.4);
+}
+
+/* Glowing red value */
+.value-down {
+  color: var(--red);
+  text-shadow: 0 0 8px rgba(255, 68, 102, 0.4);
+}
+
+/* Subtle grid pattern on stat cards */
+.stat-grid-bg {
+  background-image:
+    linear-gradient(rgba(255, 255, 255, 0.03) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(255, 255, 255, 0.03) 1px, transparent 1px);
+  background-size: 24px 24px;
+}
+
+/* Nav underline animation */
+.nav-link {
+  position: relative;
+}
+.nav-link::after {
+  content: "";
+  position: absolute;
+  bottom: -2px;
+  left: 0;
+  width: 0;
+  height: 2px;
+  background: var(--green);
+  transition: width 0.2s ease;
+}
+.nav-link.active::after,
+.nav-link:hover::after {
+  width: 100%;
+}
+
+/* Pulse dot for live queue indicator */
+@keyframes pulse-dot {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.5; transform: scale(0.8); }
+}
+.pulse-dot {
+  animation: pulse-dot 1.2s ease-in-out infinite;
+}
+
+/* Table row hover */
+.data-table tbody tr {
+  transition: background-color 0.1s ease;
+}
+
+/* Analyze button glow */
+.analyze-btn {
+  box-shadow:
+    0 0 20px rgba(0, 255, 136, 0.2),
+    0 0 40px rgba(0, 255, 136, 0.1);
+  transition: box-shadow 0.2s ease, transform 0.1s ease;
+}
+.analyze-btn:hover:not(:disabled) {
+  box-shadow:
+    0 0 30px rgba(0, 255, 136, 0.4),
+    0 0 60px rgba(0, 255, 136, 0.2);
+  transform: translateY(-1px);
+}
+.analyze-btn:active:not(:disabled) {
+  transform: translateY(0);
+}
+
+/* SVG chart */
+.chart-line {
+  fill: none;
+  stroke: var(--green);
+  stroke-width: 2;
+  filter: drop-shadow(0 0 4px rgba(0, 255, 136, 0.5));
+}
+.chart-area {
+  fill: url(#chartGrad);
+  opacity: 0.15;
+}
+
+/* Fade-in page transition */
+@keyframes fadeUp {
+  from { opacity: 0; transform: translateY(8px); }
+  to   { opacity: 1; transform: translateY(0); }
+}
+.page-enter {
+  animation: fadeUp 0.25s ease both;
+}
