@@ -1,4 +1,4 @@
-import contextlib
+import sys
 import warnings
 
 # Load .env files at package import so DEFAULT_CONFIG's env-var overlay
@@ -18,18 +18,28 @@ except ImportError:
 
 # langchain-core 1.3.3 calls surface_langchain_deprecation_warnings() in
 # its own __init__, which prepends default-action filters for its
-# subclassed warning categories. To suppress a specific warning we must
-# install our filter AFTER langchain-core has installed its own, so import
-# it first. The package is a guaranteed transitive dep via langgraph.
-with contextlib.suppress(ImportError):
+# subclassed warning categories. To suppress a specific warning ours must be
+# installed AFTER langchain-core has installed its own. We do NOT eagerly
+# import langchain_core to achieve that ordering: doing so would drag the
+# LangChain stack into *every* importer of a leaf like
+# ``tradingagents.agents.schemas`` — including the no-LLM
+# ``app.rebalance`` / ``app.rebalance_apply`` path, whose ToS-clean cost model
+# depends on never importing an LLM client (plan R1/AC7, enforced by a
+# subprocess sys.modules-delta test). Only re-assert the filter ordering when
+# langchain_core is *already* loaded (i.e. the LLM stack is genuinely in use);
+# on the no-LLM path this is a no-op and no langchain module is imported.
+if "langchain_core" in sys.modules:  # pragma: no cover - LLM-path only
     import langchain_core  # noqa: F401
 
 # langgraph-checkpoint 4.0.3 calls Reviver() at module load without an
 # explicit allowed_objects, which triggers a noisy pending-deprecation
 # warning from langchain-core 1.3.3 on every interpreter start. The fix
 # is already merged upstream (langchain-ai/langgraph#7743, 2026-05-08)
-# and will arrive in the next langgraph-checkpoint release. Remove this
-# block (and the langchain_core preload above) when we bump past it.
+# and will arrive in the next langgraph-checkpoint release. The filter only
+# needs to exist before the warning *fires* (at langgraph-checkpoint import),
+# not before langchain_core loads, so installing it eagerly here — without the
+# preload above — keeps the LLM path quiet while the no-LLM path stays clean.
+# Remove this block when we bump past the fixed langgraph-checkpoint.
 warnings.filterwarnings(
     "ignore",
     message=r"The default value of `allowed_objects`.*",

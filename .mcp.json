@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "tradingagents": {
+      "type": "stdio",
+      "command": "python",
+      "args": ["mcp_server/tradingagents_tools.py"]
+    }
+  }
+}
