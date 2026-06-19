@@ -221,3 +221,14 @@ __marimo__/
 # Enterprise env file (secrets) and generated run reports
 .env.enterprise
 reports/
+
+# OMC orchestration runtime state (plans are committed under .omc/plans intentionally)
+.omc/state/
+.omc/sessions/
+.omc/project-memory.json
+**/.omc/state/
+**/.omc/sessions/
+**/.omc/project-memory.json
+
+# Playwright MCP page snapshots (local debugging artifacts)
+.playwright-mcp/
