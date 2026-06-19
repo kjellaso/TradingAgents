@@ -79,16 +79,34 @@ const TRADES_FIXTURE = {
   ],
 };
 
+const UNIVERSE_FIXTURE = {
+  themes: ["tech"],
+  exchanges: ["US"],
+  cap: 10,
+  available_themes: ["tech", "emerging", "environmental"],
+  available_exchanges: [
+    { code: "US", display: "United States" },
+    { code: "DE", display: "Germany" },
+  ],
+};
+
+const STRATEGIES_FIXTURE = {
+  strategies: ["momentum", "mean_reversion"],
+  default: "momentum",
+};
+
 // ── Helper: install fetch mock ─────────────────────────────────────────────
 
 async function mockFetch(page: Page): Promise<void> {
   await page.addInitScript(
-    ({ portfolio, performance, queue, analyze, trades }: {
+    ({ portfolio, performance, queue, analyze, trades, universe, strategies }: {
       portfolio: typeof PORTFOLIO_FIXTURE;
       performance: typeof PERFORMANCE_FIXTURE;
       queue: typeof QUEUE_FIXTURE;
       analyze: typeof ANALYZE_FIXTURE;
       trades: typeof TRADES_FIXTURE;
+      universe: typeof UNIVERSE_FIXTURE;
+      strategies: typeof STRATEGIES_FIXTURE;
     }) => {
       const responses: Record<string, unknown> = {
         "/portfolio": portfolio,
@@ -96,6 +114,8 @@ async function mockFetch(page: Page): Promise<void> {
         "/performance": performance,
         "/queue": queue,
         "/analyze": analyze,
+        "/universe": universe,
+        "/strategies": strategies,
       };
 
       // Track calls for assertions
@@ -128,7 +148,7 @@ async function mockFetch(page: Page): Promise<void> {
         return originalFetch(input, init);
       };
     },
-    { portfolio: PORTFOLIO_FIXTURE, performance: PERFORMANCE_FIXTURE, queue: QUEUE_FIXTURE, analyze: ANALYZE_FIXTURE, trades: TRADES_FIXTURE },
+    { portfolio: PORTFOLIO_FIXTURE, performance: PERFORMANCE_FIXTURE, queue: QUEUE_FIXTURE, analyze: ANALYZE_FIXTURE, trades: TRADES_FIXTURE, universe: UNIVERSE_FIXTURE, strategies: STRATEGIES_FIXTURE },
   );
 }
 
